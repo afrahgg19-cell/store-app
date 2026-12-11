@@ -2576,23 +2576,22 @@ def mini_report(res):
     dl, dn = num_col(res, T["last_ru"]), num_col(res, T["last_net"])
     pl, pn = num_col(res, T["pts_last_ru"]), num_col(res, T["pts_last_net"])
 
-    # 1) daily line: activation + points together
-    out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
-    out["النقاط اليومية خط"] = (pl if pl is not None else zero).round(2).values
-    # 2) daily net: activation + points together
-    out["التفعيل اليومي نت"] = (dn if dn is not None else zero).astype(int).values
-    out["النقاط اليومية نت"] = (pn if pn is not None else zero).round(2).values
-
-    # 3) the rest of the details
+    pr_, pn_ = num_col(res, T["pts_ru"]), num_col(res, T["pts_net"])
+    # order: prep (line, net) / total points (line, net) / daily line / daily net / remaining / incentive, wallet
     out["التجهيز الكلي (يوز + ريد)"] = (rem_call + act_call).astype(int).values
     out["تجهيز النت (البكج)"] = (rem_net + act_net).astype(int).values
-    out["تفعيل كلي اتصال"] = act_call.astype(int).values
-    out["تفعيل كلي نت"] = act_net.astype(int).values
+    out["النقاط الكلية يوز وريد"] = (pr_ if pr_ is not None else zero).round(2).values
+    out["النقاط الكلية نت"] = (pn_ if pn_ is not None else zero).round(2).values
+    out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
+    out["النقاط اليومية خط"] = (pl if pl is not None else zero).round(2).values
+    out["التفعيل اليومي نت"] = (dn if dn is not None else zero).astype(int).values
+    out["النقاط اليومية نت"] = (pn if pn is not None else zero).round(2).values
     out["باقي خط اتصال"] = rem_call.astype(int).values
     out["باقي خط نت"] = rem_net.astype(int).values
-    out[T["wal"]] = res[T["wal"]].values if T["wal"] in res.columns else [""] * n
     out[T["inc"]] = res[T["inc"]].values if T["inc"] in res.columns else [""] * n
-    out = out.sort_values("تفعيل كلي اتصال", ascending=False, kind="stable").reset_index(drop=True)
+    out[T["wal"]] = res[T["wal"]].values if T["wal"] in res.columns else [""] * n
+    out["_s"] = act_call.values
+    out = out.sort_values("_s", ascending=False, kind="stable").drop(columns="_s").reset_index(drop=True)
     return out, True
 
 
