@@ -1639,11 +1639,37 @@ QMETRICS = [
 ]
 
 
-def cmp_quality_summary(q):
-    # per office: activations by type and points (same columns/types as the main quality logic)
+BND_DATE_COL = None   # تقرير الباقات: رقم عمود التاريخ (A=0, B=1, ...). None = يلقاه لحاله
+
+
+def detect_date_col(df):
+    # finds the column that holds dates (most values look like 2026-10-05 or 05/10/2026 10:30)
+    best = None
+    best_score = 0.0
+    for i in range(df.shape[1]):
+        vals = df.iloc[:, i].dropna().astype(str).head(200)
+        if len(vals) == 0:
+            continue
+        if vals.str.contains(r"[-/]|\d:\d", regex=True).mean() < 0.9:
+            continue
+        parsed = pd.to_datetime(vals, errors="coerce")
+        ok = parsed.notna() & (parsed.dt.year >= 2000) & (parsed.dt.year <= 2100)
+        score = float(ok.mean())
+        if score > best_score:
+            best = i
+            best_score = score
+    if best is not None and best_score >= 0.9:
+        return best
+    return None
+
+
+def cmp_quality_summary(q, days=None):
+    # per office: activations by type and points (same columns/types as the main quality logic).
+    # days = list of days of the month to keep (None / empty = all days)
     qd = pd.DataFrame({
         "group": q.iloc[:, Q_TYPE_COL].apply(clean_code).map(QUALITY_TYPE),
         "key": q.iloc[:, Q_OFFICE_COL].apply(last10),
+        "date": pd.to_datetime(q.iloc[:, DATE_COL], errors="coerce"),
     })
     if q.shape[1] > Q_POINTS_COL:
         qd["pts"] = pd.to_numeric(
@@ -1653,6 +1679,10 @@ def cmp_quality_summary(q):
         qd["pts"] = 0.0
     qd["pts"] = qd["pts"].fillna(0)
     ignored = int(qd["group"].isna().sum())
+    no_date = 0
+    if days:
+        no_date = int(qd["date"].isna().sum())
+        qd = qd[qd["date"].dt.day.isin(days)]
     qd = qd.dropna(subset=["group"])
     gpts = {g: float(qd.loc[qd["group"] == g, "pts"].sum()) for g in ["red", "use", "net"]}
     gcnt = {g: int((qd["group"] == g).sum()) for g in ["red", "use", "net"]}
@@ -1674,14 +1704,15 @@ def cmp_quality_summary(q):
         out["نقاط الاتصال (ريد ويوز)"] = ru
         out["نقاط النت"] = nt
         out = out[QMETRICS].fillna(0)
-    return out, ignored, gpts, gcnt
+    return out, ignored, gpts, gcnt, no_date
 
 
-def cmp_bundle_rows(bnd):
-    # same naming rules as the bundles sheet: known names are merged, unknown keep their own name
+def cmp_bundle_rows(bnd, days=None):
+    # same naming rules as the bundles sheet: known names are merged, unknown keep their own name.
+    # returns (rows, info); rows is None if the bundle-name column was not found
     name_idx, hits = detect_bundle_col(bnd)
     if name_idx is None:
-        return None
+        return None, {"date_col": None, "no_date": 0}
     if bnd.shape[1] > BND_SUB_COL:
         sub_vals = bnd.iloc[:, BND_SUB_COL].map(norm_name)
     else:
@@ -1691,19 +1722,27 @@ def cmp_bundle_rows(bnd):
         "name": bnd.iloc[:, name_idx].map(norm_name),
         "sub": sub_vals,
     })
+    info = {"date_col": None, "no_date": 0}
+    if days:
+        dcol = BND_DATE_COL if BND_DATE_COL is not None else detect_date_col(bnd)
+        info["date_col"] = dcol
+        if dcol is not None and bnd.shape[1] > dcol:
+            b["date"] = pd.to_datetime(bnd.iloc[:, dcol], errors="coerce")
+            info["no_date"] = int(b["date"].isna().sum())
+            b = b[b["date"].dt.day.isin(days)].copy()
     b["label"] = [classify_bundle(n, s2) for n, s2 in zip(b["name"], b["sub"])]
     raw = bnd.iloc[:, name_idx].map(
         lambda x: "" if pd.isna(x) else re.sub(r"\s+", " ", str(x)).strip()
     )
     first_seen = {}
-    for nm_n, nm_raw in zip(b["name"], raw):
+    for nm_n, nm_raw in zip(b["name"], raw.loc[b.index]):
         if nm_n and nm_n not in first_seen:
             first_seen[nm_n] = nm_raw
     unk = b["label"].isna() & (b["name"] != "")
     b.loc[unk, "label"] = b.loc[unk, "name"].map(first_seen)
     b = b.dropna(subset=["label", "key"])
     b = b[b["label"] != SKIP_BUNDLE]
-    return b[["key", "label"]]
+    return b[["key", "label"]], info
 
 
 def cmp_remaining(dist, live):
@@ -1903,11 +1942,18 @@ def cmp_add_excel_chart(data, sheet, n_rows, title):
         return data
 
 
-def cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist=None, live=None, targets=None):
+def cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist=None, live=None, targets=None, days=None):
     # returns a dict; on a problem {"error": [messages]}
+    # days = days of the month chosen for the comparison (None / empty = full comparison)
+    days = sorted(set(int(x) for x in days)) if days else None
     targets = targets or {}
+    if days:
+        targets = {}   # a monthly target is not meaningful for a few days only
     adf = cmp_agents_df(agents)
     msgs = []
+    if days:
+        msgs.append("المقارنة لأيام محددة من الشهر: " + " ، ".join(str(x) for x in days)
+                    + " (تاركت مدير المبيعات ما ينحسب)")
     need = None
     if dist is not None:
         need, removed = cmp_remaining(dist, live)
@@ -1917,18 +1963,29 @@ def cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist=None, live=None, targ
             msgs.append("ما رفعت الايف ستوك، فالخطوط الباقية = كل الخطوط الموزعة")
     gp = gc = {"red": 0.0, "use": 0.0, "net": 0.0}
     if kind == "quality":
-        p_tbl, ig1, gp, cnt_p = cmp_quality_summary(rep_prev)
-        c_tbl, ig2, gc, cnt_c = cmp_quality_summary(rep_curr)
+        p_tbl, ig1, gp, cnt_p, nd1 = cmp_quality_summary(rep_prev, days)
+        c_tbl, ig2, gc, cnt_c, nd2 = cmp_quality_summary(rep_curr, days)
         if ig1 or ig2:
             msgs.append("صفوف كوالتي متجاهلة (نوع غير معروف): " + str(ig1) + " / " + str(ig2))
+        if days and (nd1 or nd2):
+            msgs.append("صفوف كوالتي بدون تاريخ مقروء (انستبعدت): " + str(nd1) + " / " + str(nd2))
         metric = "مجموع التفعيل"
         main, um = cmp_build(adf, p_tbl, c_tbl, QMETRICS, QMETRICS[:4], metric, lp, lc, need)
         extras_tail = []
     else:
-        bp = cmp_bundle_rows(rep_prev)
-        bc = cmp_bundle_rows(rep_curr)
+        bp, info_p = cmp_bundle_rows(rep_prev, days)
+        bc, info_c = cmp_bundle_rows(rep_curr, days)
         if bp is None or bc is None:
             return {"error": ["ما لقيت عمود اسم الباقة بأحد التقريرين"]}
+        if days:
+            if info_p["date_col"] is None or info_c["date_col"] is None:
+                return {"error": ["ما لقيت عمود التاريخ بتقرير الباقات حتى أفلتر بالأيام. "
+                                  "حدد رقم العمود بالثابت BND_DATE_COL بالكود (A=0, B=1, ...)"]}
+            msgs.append("عمود التاريخ بتقرير الباقات: " + letter_of(info_p["date_col"]) + " / "
+                        + letter_of(info_c["date_col"]))
+            if info_p["no_date"] or info_c["no_date"]:
+                msgs.append("صفوف باقات بدون تاريخ مقروء (انستبعدت): "
+                            + str(info_p["no_date"]) + " / " + str(info_c["no_date"]))
         p_tbl = bp.groupby("key").size().to_frame("عدد الباقات")
         c_tbl = bc.groupby("key").size().to_frame("عدد الباقات")
         metric = "عدد الباقات"
@@ -2007,6 +2064,8 @@ def compare_page():
     lc = lc.strip() or "هذا الشهر"
     if lp == lc:
         lc = lc + " 2"
+    days = st.multiselect("أيام المقارنة (اتركها فاضية = مقارنة كلية لكل الأيام)",
+                          list(range(1, 32)), key="cmp_days")
     f1, f2, f3 = st.columns(3)
     with f1:
         up_a = st.file_uploader("تقرير الوكلاء (إجباري)", key="cmp_agents")
@@ -2061,7 +2120,7 @@ def compare_page():
             return
     if st.button("قارن", key="cmp_go"):
         try:
-            res = cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist, live, targets)
+            res = cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist, live, targets, days)
         except Exception:
             st.error("حدث خطأ")
             st.code(traceback.format_exc())
@@ -2190,6 +2249,11 @@ def alerts_frame(res, low):
         d["تفعيل آخر يوم"] = last.values
         pr, pn = num_col(res, T["pts_ru"]), num_col(res, T["pts_net"])
         d["النقاط"] = ((pr if pr is not None else zero) + (pn if pn is not None else zero)).round(2).values
+# بعد سطر:   d["النقاط"] = ((pr if pr is not None else zero) + (pn if pn is not None else zero)).round(2).values
+# ضيف هذي السطرين (بنفس المسافة البادئة، داخل if has_q:):
+
+        lpr, lpn = num_col(res, T["pts_last_ru"]), num_col(res, T["pts_last_net"])
+        d["نقاط آخر يوم"] = ((lpr if lpr is not None else zero) + (lpn if lpn is not None else zero)).round(2).values
         d["المستوى"] = cmp_levels(d["مجموع التفعيل"], pd.Series([True] * n))
     rd, us, nw = remaining_cols(res)
     has_stock = rd is not None or us is not None or nw is not None
@@ -2328,7 +2392,7 @@ def build_all_zip(res, call_df, need_df):
         z.writestr("need_lines.xlsx", format_excel(need_df))
         kt, _, _ = kpi_table(res, saved_targets_all())
         z.writestr("kpi.xlsx", format_excel(kt))
-        z.writestr("mini_report.xlsx", format_excel(mini_report(res)[0]))
+        z.writestr("mini_report.xlsx", mini_excel(res))
         reps = clean_rep(res[T["rep"]]) if T["rep"] in res.columns else pd.Series(["بدون مندوب"] * len(res))
         for i, rep in enumerate(sorted(set(reps)), start=1):
             sub = res[(reps == rep).values]
@@ -2336,13 +2400,29 @@ def build_all_zip(res, call_df, need_df):
     return buf.getvalue()
 
 
-def rep_perf(d, tg):
-    # performance per rep: active offices %, share of points, and performance vs the average office
+def last_quality_day(res):
+    # the last date in the quality report (text), or "" if there is none
+    src = res.attrs.get("points_src")
+    if src is None or len(src) == 0:
+        return ""
+    dated = src.dropna(subset=["date"])
+    if len(dated) == 0:
+        return ""
+    return str(dated["date"].max().date())
+
+
+def rep_perf(d, tg, day_txt=""):
+    # performance per rep: ALL days of the month + ONE day (the last day of the quality report)
     reps = d[T["rep"]]
     n_all = len(d)
     tot_pts = float(d["النقاط"].sum())
     avg_all = tot_pts / n_all if n_all else 0
     tgt_all = sum(float(tg.get(k, 0) or 0) for k in ("net", "red", "use"))
+    has_day = "نقاط آخر يوم" in d.columns
+    sfx = (" (" + day_txt + ")") if day_txt else ""
+    if has_day:
+        day_pts_all = float(d["نقاط آخر يوم"].sum())
+        day_avg_all = day_pts_all / n_all if n_all else 0
     rows = []
     for rep in sorted(set(reps)):
         sub = d[reps == rep]
@@ -2361,13 +2441,24 @@ def rep_perf(d, tg):
         }
         if tgt_all > 0 and n_all:
             row["نسبة من التاركت الموزّع %"] = round(pts / (tgt_all * n / n_all) * 100, 1)
+        if has_day:
+            dpts = float(sub["نقاط آخر يوم"].sum())
+            row["مكاتب فعّالة آخر يوم" + sfx] = int((sub["تفعيل آخر يوم"] > 0).sum())
+            row["تفعيل آخر يوم" + sfx] = int(sub["تفعيل آخر يوم"].sum())
+            row["نقاط آخر يوم" + sfx] = round(dpts, 1)
+            row["حصته من نقاط آخر يوم %"] = round(dpts / day_pts_all * 100, 1) if day_pts_all else 0
+            row["نسبة أداء آخر يوم %"] = round((dpts / n) / day_avg_all * 100, 1) if (n and day_avg_all) else 0
         rows.append(row)
     out = pd.DataFrame(rows).sort_values("نسبة الأداء %", ascending=False, kind="stable")
     return out.reset_index(drop=True)
 
 
 def mini_report(res):
-    # small report: remaining lines come from the first sheet; total prep = remaining + total activation
+    # small report. order of the columns:
+    #   office / number / rep
+    #   daily line activation + daily line points   (next to each other)
+    #   daily net activation  + daily net points    (next to each other)
+    #   then the rest of the details
     n = len(res)
     zero = pd.Series([0] * n)
     out = pd.DataFrame({
@@ -2389,19 +2480,39 @@ def mini_report(res):
     ar, au, an = num_col(res, T["act_red"]), num_col(res, T["act_use"]), num_col(res, T["act_net"])
     act_call = (ar if ar is not None else zero) + (au if au is not None else zero)
     act_net = an if an is not None else zero
+
+    dl, dn = num_col(res, T["last_ru"]), num_col(res, T["last_net"])
+    pl, pn = num_col(res, T["pts_last_ru"]), num_col(res, T["pts_last_net"])
+
+    # 1) daily line: activation + points together
+    out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
+    out["النقاط اليومية خط"] = (pl if pl is not None else zero).round(2).values
+    # 2) daily net: activation + points together
+    out["التفعيل اليومي نت"] = (dn if dn is not None else zero).astype(int).values
+    out["النقاط اليومية نت"] = (pn if pn is not None else zero).round(2).values
+
+    # 3) the rest of the details
     out["التجهيز الكلي (يوز + ريد)"] = (rem_call + act_call).astype(int).values
     out["تجهيز النت (البكج)"] = (rem_net + act_net).astype(int).values
     out["تفعيل كلي اتصال"] = act_call.astype(int).values
     out["تفعيل كلي نت"] = act_net.astype(int).values
     out["باقي خط اتصال"] = rem_call.astype(int).values
     out["باقي خط نت"] = rem_net.astype(int).values
-    dl, dn = num_col(res, T["last_ru"]), num_col(res, T["last_net"])
-    out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
-    out["التفعيل اليومي نت"] = (dn if dn is not None else zero).astype(int).values
     out[T["wal"]] = res[T["wal"]].values if T["wal"] in res.columns else [""] * n
     out[T["inc"]] = res[T["inc"]].values if T["inc"] in res.columns else [""] * n
     out = out.sort_values("تفعيل كلي اتصال", ascending=False, kind="stable").reset_index(drop=True)
     return out, True
+
+
+def mini_excel(res):
+    # the mini report file: first sheet = mini report, second sheet = bundles report
+    # (the second sheet is there only if the bundles report was uploaded in the first tab)
+    mini = mini_report(res)[0]
+    bundles = res.attrs.get("bundles")
+    extras = []
+    if bundles is not None:
+        extras.append((T["bnd"], bundles))
+    return format_excel(mini, extras)
 
 
 def random_page():
@@ -2486,11 +2597,13 @@ def random_page():
                        file_name="need_lines.xlsx", mime=XLSX_MIME, key="dl_need")
 
     if has_q:
-        st.subheader("نسبة أداء كل مندوب")
-        st.caption("نسبة الأداء = معدل نقاط مكتب المندوب ÷ معدل نقاط المكتب العام × 100 (100% = مثل المعدل). نسبة التاركت تظهر إذا حددتي التاركت بتبويب كيبي اي")
-        perf = rep_perf(d, saved_targets_all())
+        day_txt = last_quality_day(res)
+        st.subheader("نسبة أداء كل مندوب - كل الأيام + آخر يوم بالكوالتي")
+        st.caption("نسبة الأداء = معدل نقاط مكتب المندوب ÷ معدل نقاط المكتب العام × 100 (100% = مثل المعدل). أعمدة (آخر يوم) تخص يوم واحد بس: " + (day_txt or "-") + ". نسبة التاركت تظهر إذا حددتي التاركت بتبويب كيبي اي")
+        perf = rep_perf(d, saved_targets_all(), day_txt)
         show_table(perf)
-        st.bar_chart(perf.set_index("المندوب")[["نسبة الأداء %"]])
+        chart_cols = [c for c in perf.columns if c == "نسبة الأداء %" or c == "نسبة أداء آخر يوم %"]
+        st.bar_chart(perf.set_index("المندوب")[chart_cols])
         st.download_button("تحميل أداء المندوبين (إكسل)", data=format_excel(perf),
                            file_name="rep_performance.xlsx", mime=XLSX_MIME, key="dl_perf")
 
@@ -2559,7 +2672,7 @@ def kpi_page():
     st.caption("الباقي من الشيت الأول (ريد + يوز، والنت البكج اليومي فقط). التجهيز الكلي = الباقي + التفعيل الكلي")
     mini, has_m = mini_report(res)
     show_table(mini)
-    st.download_button("تحميل التقرير المصغّر (إكسل)", data=format_excel(mini), file_name=report_file_name(),
+    st.download_button("تحميل التقرير المصغّر (إكسل)", data=mini_excel(res), file_name=report_file_name(),
                        mime=XLSX_MIME, key="dl_mini")
 
 
