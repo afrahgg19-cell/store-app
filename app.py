@@ -2028,6 +2028,41 @@ def cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist=None, live=None, targ
             "final": final, "metric": metric}
 
 
+CMP_PTS = ["نقاط الاتصال (ريد ويوز)", "نقاط النت", "مجموع النقاط"]
+
+
+def cmp_run_days(agents, rep_curr, d1, d2, dist=None, live=None):
+    # compare two days of the SAME quality report, points only
+    adf = cmp_agents_df(agents)
+    msgs = []
+    need = None
+    if dist is not None:
+        need, removed = cmp_remaining(dist, live)
+    lp, lc = "يوم " + str(d1), "يوم " + str(d2)
+    msgs.append("مقارنة بالنقاط بين " + lp + " و " + lc + " من تقرير الكوالتي")
+    t1, _, _, _, nd = cmp_quality_summary(rep_curr, [d1])
+    t2, _, _, _, _ = cmp_quality_summary(rep_curr, [d2])
+    if nd:
+        msgs.append("صفوف كوالتي بدون تاريخ مقروء (انستبعدت): " + str(nd))
+    tbls = []
+    for t in (t1, t2):
+        t = t.reindex(columns=QMETRICS).fillna(0)
+        t["مجموع النقاط"] = t["نقاط الاتصال (ريد ويوز)"] + t["نقاط النت"]
+        tbls.append(t[CMP_PTS])
+    p_tbl, c_tbl = tbls
+    metric = "مجموع النقاط"
+    if float(p_tbl[metric].sum()) == 0 and float(c_tbl[metric].sum()) == 0:
+        return {"error": ["ما لقيت نقاط بهذي الأيام، تأكد من الأيام ومن الملف"]}
+    main, um = cmp_build(adf, p_tbl, c_tbl, CMP_PTS, [], metric, lp, lc, need)
+    reps = cmp_reps(main, metric, lp, lc)
+    extras = [("المندوبين", reps)]
+    if len(um) > 0:
+        extras.append((T["unmatched"], um))
+        msgs.append("مكاتب غير مطابقة اننقلت لشيت منفصل: " + str(len(um)))
+    return {"main": main, "extras": extras, "msgs": msgs, "reps": reps, "metric": metric,
+            "lp": lp, "lc": lc}
+
+
 def cmp_show_rep_charts(reps, metric, lp, lc):
     pcol = metric + " (" + lp + ")"
     ccol = metric + " (" + lc + ")"
@@ -2089,7 +2124,16 @@ def compare_page():
                 targets["red"] = st.number_input("تاركت ريد", min_value=0, value=int(saved.get("red", 0)), step=100, key="cmp_tr")
             with t3:
                 targets["use"] = st.number_input("تاركت يوز", min_value=0, value=int(saved.get("use", 0)), step=100, key="cmp_tu")
-    if up_a is None or up_p is None or up_c is None:
+    day_mode = bool(days) and kind == "quality"
+    if day_mode:
+        if len(days) != 2:
+            st.info("اختر يومين بالضبط للمقارنة بالنقاط بينهم (أو اترك الأيام فاضية لمقارنة الشهرين)")
+            return
+        if up_a is None or up_c is None:
+            st.info("ارفع تقرير الوكلاء وتقرير الكوالتي (خانة " + lc + ") حتى تقارن بين اليومين")
+            return
+        up_p = up_c   # both days come from the same quality report
+    elif up_a is None or up_p is None or up_c is None:
         st.info("ارفع تقرير الوكلاء وتقريرين من نفس النوع (" + kind_lbl + ") حتى تبدأ المقارنة")
         return
     frames = []
@@ -2118,6 +2162,29 @@ def compare_page():
         if df.shape[1] < n:
             st.error("تقرير " + nm + ": عدد الأعمدة " + str(df.shape[1]) + " والمطلوب على الأقل " + str(n))
             return
+    if day_mode:
+        if st.button("قارن بين اليومين", key="cmp_go_days"):
+            try:
+                dres = cmp_run_days(agents, rep_curr, int(days[0]), int(days[1]), dist, live)
+            except Exception:
+                st.error("حدث خطأ")
+                st.code(traceback.format_exc())
+                return
+            if "error" in dres:
+                for m in dres["error"]:
+                    st.error(m)
+                return
+            dmain, dextras, dmetric = dres["main"], dres["extras"], dres["metric"]
+            for m in dres["msgs"]:
+                st.info(m)
+            show_table(dmain)
+            cmp_show_rep_charts(dres["reps"], dmetric, dres["lp"], dres["lc"])
+            show_table(dres["reps"])
+            st.download_button(
+                T["download"], data=format_excel(dmain, dextras),
+                file_name="comparison_days.xlsx", mime=XLSX_MIME, key="cmp_dl_days",
+            )
+        return
     if st.button("قارن", key="cmp_go"):
         try:
             res = cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist, live, targets, days)
