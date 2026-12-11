@@ -2055,9 +2055,13 @@ def cmp_run_days(agents, rep_curr, d1, d2, dist=None, live=None):
         return {"error": ["ما لقيت نقاط بهذي الأيام، تأكد من الأيام ومن الملف"]}
     main, um = cmp_build(adf, p_tbl, c_tbl, CMP_PTS, [], metric, lp, lc, need)
     reps = cmp_reps(main, metric, lp, lc)
+    # the office table shows the two days only: no difference columns, no total columns
+    def slim(df):
+        return df[[c for c in df.columns if CMP_DIFF not in str(c) and "مجموع" not in str(c)]]
+    main = slim(main)
     extras = [("المندوبين", reps)]
     if len(um) > 0:
-        extras.append((T["unmatched"], um))
+        extras.append((T["unmatched"], slim(um)))
         msgs.append("مكاتب غير مطابقة اننقلت لشيت منفصل: " + str(len(um)))
     return {"main": main, "extras": extras, "msgs": msgs, "reps": reps, "metric": metric,
             "lp": lp, "lc": lc}
