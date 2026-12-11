@@ -2411,6 +2411,28 @@ def last_quality_day(res):
     return str(dated["date"].max().date())
 
 
+def rep_points_table(d, col):
+    # simple per-rep table, points only: col = "النقاط" (whole month) or "نقاط آخر يوم" (last day)
+    reps = d[T["rep"]]
+    n_all = len(d)
+    tot = float(d[col].sum())
+    avg = tot / n_all if n_all else 0
+    rows = []
+    for rep in sorted(set(reps)):
+        sub = d[reps == rep]
+        n = len(sub)
+        pts = float(sub[col].sum())
+        rows.append({
+            "المندوب": rep,
+            "عدد المكاتب": n,
+            "النقاط": round(pts, 1),
+            "حصته من النقاط %": round(pts / tot * 100, 1) if tot else 0,
+            "نسبة الأداء %": round((pts / n) / avg * 100, 1) if (n and avg) else 0,
+        })
+    out = pd.DataFrame(rows).sort_values("النقاط", ascending=False, kind="stable")
+    return out.reset_index(drop=True)
+
+
 def rep_perf(d, tg, day_txt=""):
     # performance per rep: ALL days of the month + ONE day (the last day of the quality report)
     reps = d[T["rep"]]
@@ -2598,14 +2620,18 @@ def random_page():
 
     if has_q:
         day_txt = last_quality_day(res)
-        st.subheader("نسبة أداء كل مندوب - كل الأيام + آخر يوم بالكوالتي")
-        st.caption("نسبة الأداء = معدل نقاط مكتب المندوب ÷ معدل نقاط المكتب العام × 100 (100% = مثل المعدل). أعمدة (آخر يوم) تخص يوم واحد بس: " + (day_txt or "-") + ". نسبة التاركت تظهر إذا حددتي التاركت بتبويب كيبي اي")
-        perf = rep_perf(d, saved_targets_all(), day_txt)
-        show_table(perf)
-        chart_cols = [c for c in perf.columns if c == "نسبة الأداء %" or c == "نسبة أداء آخر يوم %"]
-        st.bar_chart(perf.set_index("المندوب")[chart_cols])
-        st.download_button("تحميل أداء المندوبين (إكسل)", data=format_excel(perf),
-                           file_name="rep_performance.xlsx", mime=XLSX_MIME, key="dl_perf")
+        st.caption("نسبة الأداء = معدل نقاط مكتب المندوب ÷ معدل نقاط المكتب العام × 100 (100% = مثل المعدل)")
+        st.subheader("أداء المندوبين بالنقاط - كل الشهر")
+        perf_m = rep_points_table(d, "النقاط")
+        show_table(perf_m)
+        st.download_button("تحميل أداء الشهر (إكسل)", data=format_excel(perf_m),
+                           file_name="rep_points_month.xlsx", mime=XLSX_MIME, key="dl_perf")
+        if "نقاط آخر يوم" in d.columns:
+            st.subheader("أداء المندوبين بالنقاط - آخر يوم بالكوالتي (" + (day_txt or "-") + ")")
+            perf_d = rep_points_table(d, "نقاط آخر يوم")
+            show_table(perf_d)
+            st.download_button("تحميل أداء آخر يوم (إكسل)", data=format_excel(perf_d),
+                               file_name="rep_points_last_day.xlsx", mime=XLSX_MIME, key="dl_perf_day")
 
     st.subheader("تقرير جاهز لكل مندوب")
     reps = clean_rep(res[T["rep"]]) if T["rep"] in res.columns else pd.Series(["بدون مندوب"] * len(res))
