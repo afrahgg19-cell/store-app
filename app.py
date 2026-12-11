@@ -1465,12 +1465,11 @@ except NameError:
 
 
 def target_month_key(now=None):
-    # month of the report date (= yesterday, Iraq time).
-    # the target starts again from 0 when this month changes
+    # calendar month of today (Iraq time): the target is kept from day 1 to day 31
+    # and starts again from 0 on day 1 of the next month
     if now is None:
         now = datetime.now(timezone(timedelta(hours=3)))
-    day = now - timedelta(days=1)
-    return str(day.year) + "-" + str(day.month).zfill(2)
+    return str(now.year) + "-" + str(now.month).zfill(2)
 
 
 def load_targets():
@@ -2057,7 +2056,7 @@ def cmp_run_days(agents, rep_curr, d1, d2, dist=None, live=None):
     reps = cmp_reps(main, metric, lp, lc)
     # the office table shows the two days only: no difference columns, no total columns
     def slim(df):
-        return df[[c for c in df.columns if CMP_DIFF not in str(c) and "مجموع" not in str(c)]]
+        return df[[c for c in df.columns if CMP_DIFF not in str(c) and "مجموع" not in str(c) and c != CMP_STATE]]
     main = slim(main)
     extras = [("المندوبين", reps)]
     if len(um) > 0:
