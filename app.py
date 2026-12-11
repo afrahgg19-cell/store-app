@@ -2166,35 +2166,49 @@ def compare_page():
             st.error("تقرير " + nm + ": عدد الأعمدة " + str(df.shape[1]) + " والمطلوب على الأقل " + str(n))
             return
     if day_mode:
+        # the result is kept in session_state, so the page (and the download button) stays after any rerun
         if st.button("قارن بين اليومين", key="cmp_go_days"):
+            st.session_state.pop("cmp_days_out", None)
             try:
                 dres = cmp_run_days(agents, rep_curr, int(days[0]), int(days[1]), dist, live)
+                if "error" not in dres:
+                    dres["xlsx"] = format_excel(dres["main"], dres["extras"])
             except Exception:
                 st.error("حدث خطأ")
                 st.code(traceback.format_exc())
                 return
+            st.session_state["cmp_days_out"] = dres
+        dres = st.session_state.get("cmp_days_out")
+        if dres is not None:
             if "error" in dres:
                 for m in dres["error"]:
                     st.error(m)
                 return
-            dmain, dextras, dmetric = dres["main"], dres["extras"], dres["metric"]
             for m in dres["msgs"]:
                 st.info(m)
-            show_table(dmain)
-            cmp_show_rep_charts(dres["reps"], dmetric, dres["lp"], dres["lc"])
+            show_table(dres["main"])
+            cmp_show_rep_charts(dres["reps"], dres["metric"], dres["lp"], dres["lc"])
             show_table(dres["reps"])
             st.download_button(
-                T["download"], data=format_excel(dmain, dextras),
+                T["download"], data=dres["xlsx"],
                 file_name="comparison_days.xlsx", mime=XLSX_MIME, key="cmp_dl_days",
             )
         return
     if st.button("قارن", key="cmp_go"):
+        st.session_state.pop("cmp_out", None)
         try:
             res = cmp_run(kind, agents, rep_prev, rep_curr, lp, lc, dist, live, targets, days)
+            if "error" not in res:
+                data = format_excel(res["main"], res["extras"])
+                res["xlsx"] = cmp_add_excel_chart(data, "المندوبين", len(res["reps"]), "المندوبين: " + lp + " مقابل " + lc)
         except Exception:
             st.error("حدث خطأ")
             st.code(traceback.format_exc())
             return
+        st.session_state["cmp_out"] = (kind, lp, lc, res)
+    saved_cmp = st.session_state.get("cmp_out")
+    if saved_cmp is not None and saved_cmp[0] == kind:
+        _, lp, lc, res = saved_cmp
         if "error" in res:
             for m in res["error"]:
                 st.error(m)
@@ -2213,10 +2227,8 @@ def compare_page():
             if name == "تفصيل الباقات":
                 st.write(name)
                 st.dataframe(df, use_container_width=True)
-        data = format_excel(main, extras)
-        data = cmp_add_excel_chart(data, "المندوبين", len(res["reps"]), "المندوبين: " + lp + " مقابل " + lc)
         st.download_button(
-            T["download"], data=data,
+            T["download"], data=res["xlsx"],
             file_name="comparison_" + kind + ".xlsx", mime=XLSX_MIME, key="cmp_dl",
         )
 
