@@ -2448,8 +2448,8 @@ def kpi_table(res, tg):
                         (ach["red"] + ach["use"]) if has_pts else None, elapsed, total_days, True))
     wal_done = int((res[T["wal"]] == "done").sum()) if T["wal"] in res.columns else None
     inc_done = int((res[T["inc"]] == "done").sum()) if T["inc"] in res.columns else None
-    rows.append(kpi_row("تاركت المحفظة (عدد المكاتب)", float(tg.get("wal", 0) or 0), wal_done, None, None, False))
-    rows.append(kpi_row("تاركت الحافز (عدد المكاتب)", float(tg.get("inc", 0) or 0), inc_done, None, None, False))
+    rows.append(kpi_row("تاركت المحفظة (عدد المكاتب)", float(tg.get("wal", 0) or 0), wal_done, elapsed, total_days, True))
+    rows.append(kpi_row("تاركت الحافز (عدد المكاتب)", float(tg.get("inc", 0) or 0), inc_done, elapsed, total_days, True))
     return pd.DataFrame(rows), elapsed, total_days
 
 
@@ -2752,10 +2752,19 @@ def kpi_page():
             t_wal = st.number_input("تاركت المحفظة (عدد مكاتب)", min_value=0, value=int(saved.get("wal", 0)), step=1, key="kpi_wal_" + mk)
         with k5:
             t_inc = st.number_input("تاركت الحافز (عدد مكاتب)", min_value=0, value=int(saved.get("inc", 0)), step=1, key="kpi_inc_" + mk)
-        if st.button("حفظ التاركت", key="kpi_save"):
+        # auto-save: whenever a value differs from the saved one it is saved at once (no button needed)
+        changed = (int(t_net), int(t_red), int(t_use), int(t_wal), int(t_inc)) != (
+            int(saved.get("net", 0)), int(saved.get("red", 0)), int(saved.get("use", 0)),
+            int(saved.get("wal", 0)), int(saved.get("inc", 0)))
+        if changed:
             ok1 = save_targets(mk, t_net, t_red, t_use)
             ok2 = save_kpi(mk, t_wal, t_inc)
-            st.success("انحفظ") if (ok1 and ok2) else st.warning("ما كدرت أحفظ على السيرفر، يبقى للجلسة الحالية بس")
+            if ok1 and ok2:
+                st.success("انحفظ تلقائياً")
+            else:
+                st.warning("ما كدرت أحفظ على السيرفر، يبقى للجلسة الحالية بس")
+        else:
+            st.caption("التاركت ينحفظ تلقائياً أول ما تغيّر القيمة")
     tg = {"net": t_net, "red": t_red, "use": t_use, "wal": t_wal, "inc": t_inc}
     kt, elapsed, total_days = kpi_table(res, tg)
     cards = st.columns(len(kt))
@@ -2763,7 +2772,7 @@ def kpi_page():
         with col:
             pct = r["النسبة %"]
             ach = r["المحقق"]
-            val = "-" if pct is None or pd.isna(pct) else "{:.0f}%".format(pct)
+            val = "-" if pct is None or pd.isna(pct) else ("{:.1f}%".format(pct) if pct < 10 else "{:.0f}%".format(pct))
             sub = "" if ach is None or pd.isna(ach) else "{:,.0f} من {:,.0f}".format(ach, r["التاركت"])
             st.metric(r["المؤشر"], val, sub, delta_color="off")
     show_table(kt)
