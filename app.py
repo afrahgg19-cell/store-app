@@ -1554,7 +1554,76 @@ def report_file_name(now=None):
     return T["brand"] + " " + str(day.day) + "-" + str(day.month) + ".xlsx"
 
 
+_TBL_SEEN = {}   # per script run: how many times each table layout was shown (to build stable widget keys)
+
+
+def _table_controls(df, key):
+    # sort + filter controls above a table. returns the filtered / sorted copy
+    cols = [str(c) for c in df.columns]
+    out = df.copy()
+    out.columns = cols
+    with st.expander("فرز وتصفية", expanded=False):
+        c1, c2, c3 = st.columns([2, 2, 1])
+        q = c1.text_input("بحث (بكل الأعمدة)", key=key + "_q")
+        sort_col = c2.selectbox("فرز حسب", ["بدون"] + cols, key=key + "_s")
+        desc = c3.radio("الترتيب", ["تنازلي", "تصاعدي"], horizontal=True, key=key + "_o") == "تنازلي"
+        f1, f2 = st.columns([2, 3])
+        fcol = f1.selectbox("تصفية حسب عمود", ["بدون"] + cols, key=key + "_fc")
+        if fcol != "بدون":
+            ser = out[fcol]
+            num = pd.to_numeric(ser, errors="coerce")
+            if pd.api.types.is_numeric_dtype(ser) and num.notna().any():
+                lo, hi = float(num.min()), float(num.max())
+                g1, g2 = f2.columns(2)
+                v_lo = g1.number_input("من", value=lo, key=key + "_lo")
+                v_hi = g2.number_input("إلى", value=hi, key=key + "_hi")
+                out = out[(num >= v_lo) & (num <= v_hi)]
+            else:
+                vals = sorted(set(ser.astype(str)))
+                if len(vals) <= 500:
+                    pick = f2.multiselect("القيم", vals, key=key + "_v")
+                    if pick:
+                        out = out[ser.astype(str).isin(pick)]
+                else:
+                    f2.caption("قيم كثيرة، استخدم خانة البحث")
+    if q.strip():
+        qq = q.strip().lower()
+        mask = pd.Series(False, index=out.index)
+        for c in cols:
+            mask = mask | out[c].astype(str).str.lower().str.contains(qq, regex=False, na=False)
+        out = out[mask]
+    if sort_col != "بدون":
+        num = pd.to_numeric(out[sort_col], errors="coerce")
+        if pd.api.types.is_numeric_dtype(out[sort_col]) or (num.notna().sum() >= out[sort_col].notna().sum() * 0.9 and num.notna().any()):
+            out = out.assign(_k=num).sort_values("_k", ascending=not desc, kind="stable", na_position="last").drop(columns="_k")
+        else:
+            out = out.sort_values(sort_col, ascending=not desc, kind="stable", na_position="last")
+    st.caption("عدد الصفوف: " + str(len(out)) + " من " + str(len(df)))
+    return out
+
+
+def _table_with_controls(df, key):
+    _render_table(_table_controls(df, key))
+
+
+if hasattr(st, "fragment"):
+    # a fragment reruns only itself when a sort/filter widget changes, so the report on the page stays
+    _table_with_controls = st.fragment(_table_with_controls)
+
+
 def show_table(df):
+    # table with sort + filter controls (small tables: only the table)
+    if len(df) > 3000 or len(df) < 2 or len(df.columns) < 2:
+        _render_table(df)
+        return
+    sig = "|".join(str(c) for c in df.columns)
+    h = str(abs(hash(sig)) % 10**8)
+    n = _TBL_SEEN.get(h, 0)
+    _TBL_SEEN[h] = n + 1
+    _table_with_controls(df, "tbl_" + h + "_" + str(n))
+
+
+def _render_table(df):
     # shows the table on screen with the same look as the Excel file:
     # gray cells, yellow first column, borders, centered, equal widths, font 14
     if len(df) > 3000:
