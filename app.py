@@ -234,6 +234,7 @@ item_map = {
 
 # ===== monthly distribution sheet settings =====
 M_ITEMS = [RED, USE, USE_1M, DAILY, MONTHLY, BIG_ROUTER, SMALL_MIFI]
+MKT_LBL = "باقي في السوق"   # lines distributed BEFORE the distribution period and still not activated
 M_STATUSES = ["distributed", "activated", "active"]
 
 QUALITY_TYPE = {"2": "net", "93": "red", "4": "red", "32": "use"}
@@ -675,7 +676,8 @@ def add_missing_keys(result, keys, name_map):
     return pd.concat([result, add[list(result.columns)]], ignore_index=True)
 
 
-def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
+def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None, period=None):
+    # period = (start, end) Timestamps or None (None = whole report, as before)
     a_idx = 1   # agents: B = office number
     d_idx = 5   # distribution: F = office number
     have_agents = agents is not None
@@ -758,6 +760,13 @@ def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
         live_removed_main = int(in_live.sum())
         d = d[~in_live].copy()
 
+    market = None
+    if period is not None and have_dist:
+        p0 = pd.Timestamp(period[0]).normalize()
+        p1 = pd.Timestamp(period[1]).normalize() + pd.Timedelta(days=1)
+        market = d[d["date"] < p0].copy()
+        d = d[d["date"].isna() | ((d["date"] >= p0) & (d["date"] < p1))].copy()
+
     if d.empty and have_dist:
         st.error(T["empty"])
         return None
@@ -792,6 +801,33 @@ def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
     # every office of the agents file is in the first sheet, even with no distribution (all zeros)
     name_map_all = dict(zip(agents_df["key"], agents_df[T["office_name"]]))
     result = add_missing_keys(result, list(agents_df["key"]), name_map_all)
+
+    # "باقي في السوق": lines distributed before the period and still not activated (per office, per type)
+    market_df = None
+    mkt_cols = [MKT_LBL + " " + c for c in [RED, USE, DAILY, MONTHLY]]
+    if market is not None and not market.empty:
+        mk_ct = pd.crosstab(market["key"].dropna(), market.loc[market["key"].notna(), T["item"]])
+        mk_cols_extra = [MKT_LBL + " " + c for c in mk_ct.columns if c not in (RED, USE, DAILY, MONTHLY)]
+        mkt_cols = mkt_cols + mk_cols_extra
+        result = add_missing_keys(result, list(mk_ct.index), name_map_all)
+        for c in mk_ct.columns:
+            result[MKT_LBL + " " + c] = result[T["office_no"]].map(mk_ct[c]).fillna(0).astype(int)
+        mm_ = market.dropna(subset=["key"]).copy()
+        mt2 = pd.crosstab(mm_["key"], mm_[T["item"]])
+        for col in [RED, USE, DAILY, MONTHLY]:
+            if col not in mt2.columns:
+                mt2[col] = 0
+        mt2.columns.name = None
+        mt2[T["total"]] = mt2.sum(axis=1)
+        mt2 = mt2.sort_values(T["total"], ascending=False)
+        mt2.index.name = T["office_no"]
+        mt2 = mt2.reset_index()
+        mt2.insert(0, T["office_name"], mt2[T["office_no"]].map(name_map_all).fillna(T["unmatched"]))
+        mt2.insert(2, T["rep"], mt2[T["office_no"]].map(dict(zip(agents_df["key"], agents_df[T["rep"]]))).fillna("").astype(str))
+        market_df = mt2
+    for c in mkt_cols:
+        if c not in result.columns:
+            result[c] = 0
 
     q_msg = None
     points_src = None
@@ -1082,10 +1118,16 @@ def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
     monthly_month = None
     monthly_msg = None
     dd = d_raw.dropna(subset=["date"])
+    if period is not None:
+        dd = dd[(dd["date"] >= pd.Timestamp(period[0]).normalize())
+                & (dd["date"] < pd.Timestamp(period[1]).normalize() + pd.Timedelta(days=1))]
     if not dd.empty:
         last_d = dd["date"].max()
         monthly_month = int(last_d.month)
-        in_m = dd[(dd["date"].dt.year == last_d.year) & (dd["date"].dt.month == last_d.month)].copy()
+        if period is not None:
+            in_m = dd.copy()
+        else:
+            in_m = dd[(dd["date"].dt.year == last_d.year) & (dd["date"].dt.month == last_d.month)].copy()
         in_m["lkey"] = in_m["line"].map(lambda s_: last10(s_) or s_)
         in_m = in_m.sort_values("date", kind="stable")
         in_m = in_m.drop_duplicates(subset="lkey", keep="last")
@@ -1130,6 +1172,7 @@ def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
         T["office_name"], T["office_no"], T["rep"],
         RED, USE, DAILY, MONTHLY, BIG_ROUTER, SMALL_MIFI,
         T["total"],
+        MKT_LBL,
         T["act_red"], T["act_use"], T["act_net"],
         T["last_ru"], T["last_net"],
         T["pts_ru"], T["pts_net"], T["pts_last_ru"], T["pts_last_net"],
@@ -1207,6 +1250,7 @@ def compute(agents, dist, q, inc=None, wal=None, bnd=None, live=None):
     result.attrs["bundles"] = bundle_df
     result.attrs["points_src"] = points_src
     result.attrs["monthly"] = monthly_df
+    result.attrs["market"] = market_df
     result.attrs["unmatched"] = unmatched_df
     result.attrs["monthly_month"] = monthly_month
     result.attrs["monthly_msg"] = monthly_msg
@@ -1390,7 +1434,14 @@ def write_points_sheet(ws, info):
     ws.freeze_panes = "A" + str(hr + 1)
 
 
-def format_excel(df, extras=None, points=None, after_points=None):
+def dist_sheet_name(now=None):
+    # first sheet of the main report: "توزيع شهر <current month number>" (Iraq time)
+    if now is None:
+        now = datetime.now(timezone(timedelta(hours=3)))
+    return "توزيع شهر " + str(now.month)
+
+
+def format_excel(df, extras=None, points=None, after_points=None, first_name="Sheet1"):
     # writes df (and optional extra sheet) to xlsx bytes: gray cells, yellow first column,
     # borders, centered text, equal column widths, font size 14
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -1428,8 +1479,8 @@ def format_excel(df, extras=None, points=None, after_points=None):
 
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Sheet1")
-        style_sheet(writer.sheets["Sheet1"])
+        df.to_excel(writer, index=False, sheet_name=first_name)
+        style_sheet(writer.sheets[first_name])
         if extras is not None:
             for sheet_name, sheet_df in extras:
                 sheet_df.to_excel(writer, index=False, sheet_name=sheet_name)
@@ -2590,16 +2641,32 @@ def mini_report(res):
 
     pr_, pn_ = num_col(res, T["pts_ru"]), num_col(res, T["pts_net"])
     # order: prep (line, net) / total points (line, net) / daily line / daily net / remaining / incentive, wallet
-    out["التجهيز الكلي (يوز + ريد)"] = (rem_call + act_call).astype(int).values
-    out["تجهيز النت (البكج)"] = (rem_net + act_net).astype(int).values
+    # "باقي في السوق" = lines distributed before the distribution period, still not activated
+    def mkt(names):
+        tot = zero.copy()
+        for nm in names:
+            c = MKT_LBL + " " + nm
+            if c in res.columns:
+                tot = tot + pd.to_numeric(res[c], errors="coerce").fillna(0).reset_index(drop=True)
+        return tot
+
+    mkt_call = mkt([RED, USE, USE_1M])
+    mkt_net = mkt([DAILY])
+    prep_call = rem_call + act_call
+    prep_net = rem_net + act_net
+    out["التجهيز الكلي (يوز + ريد)"] = prep_call.astype(int).values
+    out[MKT_LBL + " خط"] = mkt_call.astype(int).values
+    out["تجهيز النت (البكج)"] = prep_net.astype(int).values
+    out[MKT_LBL + " نت"] = mkt_net.astype(int).values
     out["النقاط الكلية يوز وريد"] = (pr_ if pr_ is not None else zero).round(2).values
     out["النقاط الكلية نت"] = (pn_ if pn_ is not None else zero).round(2).values
     out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
     out["النقاط اليومية خط"] = (pl if pl is not None else zero).round(2).values
     out["التفعيل اليومي نت"] = (dn if dn is not None else zero).astype(int).values
     out["النقاط اليومية نت"] = (pn if pn is not None else zero).round(2).values
-    out["باقي خط اتصال"] = rem_call.astype(int).values
-    out["باقي خط نت"] = rem_net.astype(int).values
+    # remaining = prepared + remaining in the market - activated
+    out["باقي خط اتصال"] = (prep_call + mkt_call - act_call).astype(int).values
+    out["باقي خط نت"] = (prep_net + mkt_net - act_net).astype(int).values
     out[T["inc"]] = res[T["inc"]].values if T["inc"] in res.columns else [""] * n
     out[T["wal"]] = res[T["wal"]].values if T["wal"] in res.columns else [""] * n
     out["_s"] = act_call.values
@@ -2616,6 +2683,52 @@ def mini_excel(res):
     if bundles is not None:
         extras.append((T["bnd"], bundles))
     return format_excel(mini, extras)
+
+
+def manager_page():
+    st.title("مانجر")
+    res = st.session_state.get("last_result")
+    if res is None:
+        st.info("سوّي حساب بالتقرير الرئيسي أول، وبعدها تطلع النقاط هنا مباشرة")
+        return
+    src = res.attrs.get("points_src")
+    if src is None or len(src) == 0:
+        st.info("ارفع تقرير الكوالتي بالتقرير الرئيسي حتى تطلع النقاط")
+        return
+    s2 = src.copy()
+    s2["pts"] = pd.to_numeric(s2["pts"], errors="coerce").fillna(0)
+
+    def pts(df, groups):
+        return float(df.loc[df["group"].isin(groups), "pts"].sum())
+
+    dated = s2.dropna(subset=["date"])
+    day_txt = ""
+    last_df = s2.iloc[0:0]
+    if len(dated) > 0:
+        last = dated["date"].max().normalize()
+        day_txt = str(last.date())
+        last_df = dated[dated["date"].dt.normalize() == last]
+
+    st.subheader("النقاط الكلية (كل الشهر)")
+    c1, c2 = st.columns(2)
+    c1.metric("نقاط الاتصال (كل الايتمات بدون النت)", "{:,.0f}".format(pts(s2, ["red", "use"])))
+    c2.metric("نقاط النت (كله)", "{:,.0f}".format(pts(s2, ["net"])))
+
+    st.subheader("اليومي - آخر يوم بالكوالتي" + (" (" + day_txt + ")" if day_txt else ""))
+    if day_txt:
+        d1, d2 = st.columns(2)
+        d1.metric("نقاط الاتصال اليومية", "{:,.0f}".format(pts(last_df, ["red", "use"])))
+        d2.metric("نقاط النت اليومية", "{:,.0f}".format(pts(last_df, ["net"])))
+    else:
+        st.info("ما لقيت تواريخ بتقرير الكوالتي")
+
+    tbl = pd.DataFrame({
+        "النوع": ["الاتصال (ريد + يوز)", "ريد", "يوز", "النت"],
+        "الكلي (الشهر)": [pts(s2, ["red", "use"]), pts(s2, ["red"]), pts(s2, ["use"]), pts(s2, ["net"])],
+        "آخر يوم" + (" " + day_txt if day_txt else ""): [
+            pts(last_df, ["red", "use"]), pts(last_df, ["red"]), pts(last_df, ["use"]), pts(last_df, ["net"])],
+    })
+    show_table(tbl.round(1))
 
 
 def random_page():
@@ -2752,6 +2865,8 @@ def kpi_page():
             t_wal = st.number_input("تاركت المحفظة (عدد مكاتب)", min_value=0, value=int(saved.get("wal", 0)), step=1, key="kpi_wal_" + mk)
         with k5:
             t_inc = st.number_input("تاركت الحافز (عدد مكاتب)", min_value=0, value=int(saved.get("inc", 0)), step=1, key="kpi_inc_" + mk)
+        if (t_wal > len(res) or t_inc > len(res)) and len(res) > 0:
+            st.warning("تاركت المحفظة أو الحافز أكبر من عدد المكاتب (" + str(len(res)) + ")، تأكد من الرقم")
         # auto-save: whenever a value differs from the saved one it is saved at once (no button needed)
         changed = (int(t_net), int(t_red), int(t_use), int(t_wal), int(t_inc)) != (
             int(saved.get("net", 0)), int(saved.get("red", 0)), int(saved.get("use", 0)),
@@ -2895,12 +3010,25 @@ def main_page():
                     st.write(T["live"])
                     st.dataframe(live.head(5))
 
+            use_period = st.checkbox("فترة التوزيع", key="use_period",
+                                     help="الخطوط الموزعة قبل الفترة وبعدها غير مفعّلة تطلع باسم باقي في السوق")
+            period = None
+            if use_period:
+                _today = datetime.now(timezone(timedelta(hours=3))).date()
+                pc1, pc2 = st.columns(2)
+                p_from = pc1.date_input("فترة التوزيع - من", value=_today.replace(day=1), key="period_from")
+                p_to = pc2.date_input("فترة التوزيع - إلى", value=_today, key="period_to")
+                if p_to < p_from:
+                    st.error("تاريخ النهاية قبل تاريخ البداية")
+                else:
+                    period = (p_from, p_to)
+
             if st.button(T["calc"]):
                 save_ok = save_targets(mk, tgt_net, tgt_red, tgt_use)
                 if not save_ok:
                     st.caption(T["tgt_nosave"])
                 try:
-                    result = compute(agents, dist, q, inc, wal, bnd, live)
+                    result = compute(agents, dist, q, inc, wal, bnd, live, period)
                     if result is not None:
                         st.session_state["last_result"] = result
                         show_table(result)
@@ -2927,6 +3055,11 @@ def main_page():
                             after_points = [(m_name, monthly_df)]
                             if result.attrs.get("monthly_msg"):
                                 st.info(result.attrs.get("monthly_msg"))
+                        market_df = result.attrs.get("market")
+                        if market_df is not None and len(market_df) > 0:
+                            st.write(MKT_LBL)
+                            show_table(market_df)
+                            after_points.append((MKT_LBL, market_df))
                         um_df = result.attrs.get("unmatched")
                         if um_df is not None and len(um_df) > 0:
                             st.write(T["um_title"])
@@ -2939,7 +3072,7 @@ def main_page():
                         if points_info is not None:
                             st.write(T["pts_sheet"])
                             st.dataframe(points_info["display"], use_container_width=True)
-                        xlsx_bytes = format_excel(result, extras, points_info, after_points)
+                        xlsx_bytes = format_excel(result, extras, points_info, after_points, first_name=dist_sheet_name())
                         st.session_state["last_xlsx"] = xlsx_bytes
                         st.download_button(
                             T["download"],
@@ -2952,7 +3085,7 @@ def main_page():
                     st.code(traceback.format_exc())
 
 
-tab_main, tab_cmp, tab_rnd, tab_kpi = st.tabs(["التقرير الرئيسي", "مقارنة شهرين", "عشوائيات", "كيبي اي"])
+tab_main, tab_cmp, tab_rnd, tab_kpi, tab_mgr = st.tabs(["التقرير الرئيسي", "مقارنة شهرين", "عشوائيات", "كيبي اي", "مانجر"])
 with tab_main:
     main_page()
 with tab_cmp:
@@ -2961,3 +3094,5 @@ with tab_rnd:
     random_page()
 with tab_kpi:
     kpi_page()
+with tab_mgr:
+    manager_page()
