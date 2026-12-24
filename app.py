@@ -2727,6 +2727,8 @@ def mini_report(res):
     out[MKT_LBL + " خط"] = mkt_call.astype(int).values
     out["تجهيز النت (البكج)"] = prep_net.astype(int).values
     out[MKT_LBL + " نت"] = mkt_net.astype(int).values
+    out["التفعيل الكلي يوز وريد"] = act_call.astype(int).values
+    out["تفعيل النت (الأسبوعي والشهري)"] = act_net.astype(int).values
     out["النقاط الكلية يوز وريد"] = (pr_ if pr_ is not None else zero).round(2).values
     out["النقاط الكلية نت"] = (pn_ if pn_ is not None else zero).round(2).values
     out["التفعيل اليومي خط"] = (dl if dl is not None else zero).astype(int).values
