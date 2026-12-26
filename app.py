@@ -1441,7 +1441,7 @@ def dist_sheet_name(now=None):
     return "توزيع شهر " + str(now.month)
 
 
-def format_excel(df, extras=None, points=None, after_points=None, first_name="Sheet1"):
+def format_excel(df, extras=None, points=None, after_points=None, first_name="Sheet1", commas=False):
     # writes df (and optional extra sheet) to xlsx bytes: gray cells, yellow first column,
     # borders, centered text, equal column widths, font size 14
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -1459,6 +1459,8 @@ def format_excel(df, extras=None, points=None, after_points=None, first_name="Sh
             for cell in row:
                 is_header = cell.row == 1
                 cell.font = Font(size=FONT_SIZE, bold=is_header)
+                if commas and not is_header and isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
+                    cell.number_format = "#,##0.##"   # thousands separator
                 cell.alignment = center
                 cell.border = border
                 if cell.column == 1:
@@ -1476,6 +1478,8 @@ def format_excel(df, extras=None, points=None, after_points=None, first_name="Sh
                 max_lines = max(max_lines, n)
         ws.row_dimensions[1].height = max_lines * HEADER_LINE_PT + 6
         ws.freeze_panes = "B2"
+        if ws.max_row > 1 and ws.max_column > 0:
+            ws.auto_filter.ref = ws.dimensions   # sort / filter buttons on the header row in Excel
 
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -1602,8 +1606,8 @@ def _table_controls(df, key):
     return out
 
 
-def _table_with_controls(df, key):
-    _render_table(_table_controls(df, key))
+def _table_with_controls(df, key, commas=False):
+    _render_table(_table_controls(df, key), commas)
 
 
 if hasattr(st, "fragment"):
@@ -1611,19 +1615,19 @@ if hasattr(st, "fragment"):
     _table_with_controls = st.fragment(_table_with_controls)
 
 
-def show_table(df):
+def show_table(df, commas=False):
     # table with sort + filter controls (small tables: only the table)
     if len(df) > 3000 or len(df) < 2 or len(df.columns) < 2:
-        _render_table(df)
+        _render_table(df, commas)
         return
     sig = "|".join(str(c) for c in df.columns)
     h = str(abs(hash(sig)) % 10**8)
     n = _TBL_SEEN.get(h, 0)
     _TBL_SEEN[h] = n + 1
-    _table_with_controls(df, "tbl_" + h + "_" + str(n))
+    _table_with_controls(df, "tbl_" + h + "_" + str(n), commas)
 
 
-def _render_table(df):
+def _render_table(df, commas=False):
     # shows the table on screen with the same look as the Excel file:
     # gray cells, yellow first column, borders, centered, equal widths, font 14
     if len(df) > 3000:
@@ -1631,7 +1635,12 @@ def _render_table(df):
         return
     try:
         def fmt(v):
-            if isinstance(v, float) and v == v and v == int(v):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                if commas:
+                    return "{:,}".format(int(v)) if v == int(v) else "{:,}".format(round(float(v), 2))
+                if isinstance(v, float) and v == int(v):
+                    return str(int(v))
+            elif isinstance(v, float) and v == v and v == int(v):
                 return str(int(v))
             return v
 
@@ -2593,7 +2602,7 @@ def build_all_zip(res, call_df, need_df):
         z.writestr("call_center.xlsx", format_excel(call_df))
         z.writestr("need_lines.xlsx", format_excel(need_df))
         kt, _, _ = kpi_table(res, saved_targets_all())
-        z.writestr("kpi.xlsx", format_excel(kt))
+        z.writestr("kpi.xlsx", format_excel(kt, commas=True))
         z.writestr("mini_report.xlsx", mini_excel(res))
         reps = clean_rep(res[T["rep"]]) if T["rep"] in res.columns else pd.Series(["بدون مندوب"] * len(res))
         for i, rep in enumerate(sorted(set(reps)), start=1):
@@ -2961,13 +2970,13 @@ def kpi_page():
             val = "-" if pct is None or pd.isna(pct) else ("{:.1f}%".format(pct) if pct < 10 else "{:.0f}%".format(pct))
             sub = "" if ach is None or pd.isna(ach) else "{:,.0f} من {:,.0f}".format(ach, r["التاركت"])
             st.metric(r["المؤشر"], val, sub, delta_color="off")
-    show_table(kt)
+    show_table(kt, commas=True)
     pct_df = kt.dropna(subset=["النسبة %"]).set_index("المؤشر")[["النسبة %"]]
     if len(pct_df) > 0:
         st.bar_chart(pct_df)
     if elapsed and total_days:
         st.caption("التوقع = المحقق ÷ الأيام اللي مضت ({}) × أيام الشهر ({}). الأيام من آخر تاريخ بتقرير الكوالتي، والنقاط من الشيت الأول".format(elapsed, total_days))
-    st.download_button("تحميل الكيبي اي (إكسل)", data=format_excel(kt), file_name="kpi.xlsx",
+    st.download_button("تحميل الكيبي اي (إكسل)", data=format_excel(kt, commas=True), file_name="kpi.xlsx",
                        mime=XLSX_MIME, key="dl_kpi")
 
     st.subheader("التقرير المصغّر")
